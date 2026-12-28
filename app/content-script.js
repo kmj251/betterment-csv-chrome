@@ -400,6 +400,8 @@ function parseAllBettermentActivities(onProgress = () => {}) {
           activityType = 'trading';
         } else if (rowText.includes('advisory fee')) {
           activityType = 'advisory-fee';
+        } else if (rowText.includes('securities lending income')) {
+          activityType = 'securities-lending-income';
         } else {
           debugLog(`⚠️ Unknown activity type, skipping row ${currentRowIndex + 1}`);
           currentRowIndex++;
@@ -457,7 +459,9 @@ function parseAllBettermentActivities(onProgress = () => {}) {
         } else if (activityType === 'trading') {
           waitForTradingExpansion(activityDate, account);
         } else if (activityType === 'advisory-fee') {
-          waitForAdvisoryFeeExpansion(activityDate, account);
+          waitForAmountExpansion(activityDate, account, 'Advisory Fee');
+        } else if (activityType === 'securities-lending-income') {
+          waitForAmountExpansion(activityDate, account, 'Securities Lending Income');
         }
       }
     
@@ -530,10 +534,10 @@ function parseAllBettermentActivities(onProgress = () => {}) {
       }
     }
     
-    function waitForAdvisoryFeeExpansion(date, account) {
+    function waitForAmountExpansion(date, account, description) {
       const gridDivs = Array.from(document.querySelectorAll('div.bmt-d_grid')).filter(isElementVisible);
       
-      let feeElement = null;
+      let amountElement = null;
       for (const gridDiv of gridDivs) {
         const leadingContent = gridDiv.querySelector('.bmt-grid-area_leading-content span');
         const trailingContent = gridDiv.querySelector('.bmt-grid-area_trailing-content span');
@@ -541,13 +545,15 @@ function parseAllBettermentActivities(onProgress = () => {}) {
         if (leadingContent?.textContent?.trim() === 'Amount' && trailingContent) {
           const amountText = trailingContent.textContent?.trim() || '';
           let amount = parseFloat(amountText.replace(/[$,]/g, ''));
+          if (!Number.isFinite(amount)) continue;
           
-          if (amount > 0) {
+          if (description === 'Advisory Fee' && amount > 0) {
             amount = -amount;
           }
           
           const existingTransaction = allTransactions.find(t =>
-            t.description === 'Advisory Fee' &&
+            t.account === account &&
+            t.description === description &&
             t.amount === amount &&
             t.date.toDateString() === date.toDateString()
           );
@@ -556,25 +562,25 @@ function parseAllBettermentActivities(onProgress = () => {}) {
             allTransactions.push({
               account: account,
               date: date,
-              description: 'Advisory Fee',
+              description,
               ticker: '',
               price: 0,
               quantity: 0,
               amount: amount
             });
-            debugLog(`💵 Added advisory fee: $${amount}`);
+            debugLog(`Added ${description}: $${amount}`);
           }
           
-          feeElement = gridDiv;
+          amountElement = gridDiv;
           break;
         }
       }
       
-      if (feeElement) {
-        closeAndMoveToNext(feeElement);
+      if (amountElement) {
+        closeAndMoveToNext(amountElement);
       } else {
-        debugLog(`⏳ Waiting for advisory fee expansion...`);
-        waitForDetails(() => waitForAdvisoryFeeExpansion(date, account), 'reading advisory fee details for');
+        debugLog(`Waiting for ${description} details...`);
+        waitForDetails(() => waitForAmountExpansion(date, account, description), `reading ${description.toLowerCase()} details for`);
       }
     }
     

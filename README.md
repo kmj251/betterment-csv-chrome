@@ -4,7 +4,7 @@
 
 Betterment is a wonderful brokerage service, but doesn't provide ticker-level transaction data for easy export. This extension provides two ways to extract your transaction data:
 
-1. **Live Activity Page Parsing** - Directly exports transactions from the Activity page including dividends, trading activity, and advisory fees
+1. **Live Activity Page Parsing** - Directly exports transactions from the Activity page including dividends, trading activity, advisory fees, and securities lending income
 2. **PDF Parsing** - Extracts transaction data from quarterly statement PDFs
 
 All processing happens entirely in your browser using PDF.js - **no data leaves your computer**.
@@ -13,7 +13,7 @@ All processing happens entirely in your browser using PDF.js - **no data leaves 
 
 - **Live Activity Export** - Download all visible transactions from the Activity page as CSV
 - **PDF Processing** - Extract transactions from quarterly statement PDFs
-- **Comprehensive Data** - Captures dividends, trades, advisory fees, and more
+- **Comprehensive Data** - Captures dividends, trades, advisory fees, and securities lending income
 - **CSV Format** - Easy to import into spreadsheet applications or tax software
 - **Client-Side Only** - All processing happens in your browser
 - **Privacy First** - No data is sent to external servers
@@ -152,6 +152,8 @@ The extension detects when you're on the Betterment Activity page and:
      payment amounts to load before closing
    - **Trading Activity**: Buys, sells, and reinvestments with ticker, price, shares
    - **Advisory Fees**: Fee amount
+   - **Securities Lending Income**: Income amount, exported as
+     `Securities Lending Income` with no ticker and zero price/shares
 5. Closes each flyout using its visible Close button, retries if dismissal is
    initially ignored, and waits until the flyout is hidden or removed before
    processing the next row

@@ -32,6 +32,18 @@ function dividendDetails(ticker = 'VO', amount = '$4.56') {
     </div>`;
 }
 
+function amountDetails(amount = '$0.02') {
+  return `
+    <div data-samba-component="true" class="bmt-d_grid bmt-ai_center bmt-bg_background.surface bmt-py_space.200 bmt-px_space.0">
+      <div data-samba-component="true" class="bmt-grid-area_leading-content bmt-d_flex bmt-flex-d_column">
+        <span class="bmt-textStyle_text100">Amount</span>
+      </div>
+      <div data-samba-component="true" class="bmt-grid-area_trailing-content bmt-d_flex bmt-flex-d_column">
+        <span class="bmt-textStyle_text100">${amount}</span>
+      </div>
+    </div>`;
+}
+
 describe('Activity flyouts', () => {
   let parser;
   let browser;
@@ -413,6 +425,86 @@ describe('Activity flyouts', () => {
       { account: 'Example account', description: 'Dividend', ticker: 'VO' },
       { account: 'Second account', description: 'Dividend', ticker: 'VTI' },
       { account: 'Second account', description: 'Dividend', ticker: 'VO' }
+    ]);
+  });
+
+  it('exports Securities Lending Income from the supplied amount-only detail structure', async () => {
+    addActivity(() => {
+      const flyout = document.createElement('div');
+      flyout.innerHTML = `${amountDetails()}<button>Close</button>`;
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    }, 'Securities Lending Income');
+    browser.URL.createObjectURL.mockReturnValue('blob:lending-test');
+    const download = vi.spyOn(document.defaultView.HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    parser.addDownloadLink();
+    const result = document.querySelector('[data-betterment-csv-link]').onclick({ preventDefault: vi.fn() });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await result;
+
+    expect(browser.URL.createObjectURL).toHaveBeenCalledOnce();
+    const csv = await browser.URL.createObjectURL.mock.calls[0][0].text();
+    expect(csv).toBe(
+      '"Account","Date","Transaction_Type","Ticker","Price","Shares","Value"\n' +
+      '"Example account","1/2/2025","Securities Lending Income","","0.00","0.000000","0.02"'
+    );
+    expect(download).toHaveBeenCalledOnce();
+    expect(document.querySelector('button')).toBeNull();
+  });
+
+  it('waits for a readable lending amount and ignores hidden amount rows', async () => {
+    let flyout;
+    addActivity(() => {
+      flyout = document.createElement('div');
+      flyout.innerHTML = `${amountDetails('Loading...')}<button>Close</button>`;
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    }, 'Securities Lending Income');
+    const hiddenFlyout = document.createElement('div');
+    hiddenFlyout.hidden = true;
+    hiddenFlyout.innerHTML = amountDetails('$99.99');
+    document.body.appendChild(hiddenFlyout);
+    const result = parser.parseAllBettermentActivities();
+
+    await vi.advanceTimersByTimeAsync(800);
+    expect(flyout.isConnected).toBe(true);
+
+    flyout.querySelector('.bmt-grid-area_trailing-content span').textContent = '$1,234.56';
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(await result).toMatchObject([{
+      description: 'Securities Lending Income',
+      amount: 1234.56
+    }]);
+  });
+
+  it('preserves equal lending payments across accounts and keeps advisory fees negative', async () => {
+    const openFlyout = () => {
+      const flyout = document.createElement('div');
+      flyout.innerHTML = `${amountDetails()}<button>Close</button>`;
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    };
+    addActivity(openFlyout, 'Securities Lending Income');
+    for (const [description, account] of [
+      ['Securities Lending Income', 'Second account'],
+      ['Advisory fee', 'Example account']
+    ]) {
+      const row = document.querySelector('[data-testid="activity-row"]').cloneNode(true);
+      row.querySelector('.bmt-grid-area_description span').textContent = description;
+      row.querySelector('.bmt-grid-area_goal span').textContent = account;
+      row.addEventListener('click', openFlyout);
+      document.body.appendChild(row);
+    }
+    const result = parser.parseAllBettermentActivities();
+
+    await vi.advanceTimersByTimeAsync(2000);
+
+    expect((await result).map(({ account, description, amount }) => ({ account, description, amount }))).toEqual([
+      { account: 'Example account', description: 'Securities Lending Income', amount: 0.02 },
+      { account: 'Second account', description: 'Securities Lending Income', amount: 0.02 },
+      { account: 'Example account', description: 'Advisory Fee', amount: -0.02 }
     ]);
   });
 });
