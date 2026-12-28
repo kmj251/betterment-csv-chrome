@@ -59,6 +59,10 @@ Coming soon!
 
 The CSV includes: Account, Date, Transaction Type, Ticker, Price, Shares, and Value.
 
+Dividend activities include ticker-prefixed descriptions such as `VO Dividend`,
+as well as `Dividend payment` and `Dividends`. After export, the button shows how
+many dividend transactions were included.
+
 If reading or closing an activity takes more than 15 seconds, the button shows an
 error instead of waiting indefinitely. No partial CSV is downloaded. Close the
 flyout before retrying. If the error persists, inspect the browser console for

@@ -68,7 +68,11 @@ describe('Activity flyouts', () => {
       <h1>Activity</h1>
       <div data-testid="activity-row">
         <span class="bmt-textStyle_text100">Jan 2, 2025</span>
-        ${activityType}
+        <div class="bmt-grid-area_description">
+          <div class="bmt-d_flex bmt-flex-d_column">
+            <span class="bmt-textStyle_text100">${activityType}</span>
+          </div>
+        </div>
         <div class="bmt-grid-area_goal"><span class="bmt-textStyle_text100">Example account</span></div>
       </div>`;
     document.querySelector('[data-testid="activity-row"]').addEventListener('click', openFlyout);
@@ -273,7 +277,7 @@ describe('Activity flyouts', () => {
     expect((await result).map(transaction => transaction.ticker)).toEqual(['VTI', 'BND']);
   });
 
-  it.each(['Dividend payment', 'Dividends', 'Dividend\u00a0payment', 'Trading activity'])('exports dividend CSV from a %s row with the supplied Dividends flyout title', async activityType => {
+  it.each(['Dividend payment', 'Dividends', 'Dividend\u00a0payment', 'VO Dividend'])('exports dividend CSV from a %s row with the supplied Dividends flyout title', async activityType => {
     addActivity(() => {
       const flyout = document.createElement('div');
       flyout.innerHTML = `<h1>Dividends</h1>${dividendDetails()}<button>Close</button>`;
@@ -298,7 +302,26 @@ describe('Activity flyouts', () => {
     expect(download).toHaveBeenCalledOnce();
     expect(document.querySelector('button')).toBeNull();
     expect(link.textContent).toContain('Download Listed Transactions to CSV');
-    expect(link.textContent).toContain('1 dividends exported');
+    expect(link.textContent).toContain('1 dividend transactions exported');
+  });
+
+  it('classifies the description rather than dividend words in the account name', async () => {
+    addActivity(() => {
+      const flyout = document.createElement('div');
+      flyout.innerHTML = `${tradeBlock()}<button>Close</button>`;
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    });
+    document.querySelector('.bmt-grid-area_goal span').textContent = 'Dividend portfolio';
+    const result = parser.parseAllBettermentActivities();
+
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(await result).toMatchObject([{
+      account: 'Dividend portfolio',
+      description: 'Trade',
+      ticker: 'VTI'
+    }]);
   });
 
   it('does not close a dividend flyout just because unrelated layout rows have loaded', async () => {

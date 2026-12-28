@@ -386,14 +386,15 @@ function parseAllBettermentActivities(onProgress = () => {}) {
         }
         
         const row = activityRows[currentRowIndex];
-        const rowText = row.textContent?.toLowerCase() || '';
+        const description = row.querySelector('.bmt-grid-area_description')?.textContent ?? row.textContent ?? '';
+        const rowText = description.replace(/\s+/g, ' ').trim().toLowerCase();
         
         debugLog(`\n🎯 ===== Processing row ${currentRowIndex + 1}/${activityRows.length} =====`);
         debugLog(`🎯 Row preview: "${rowText.substring(0, 80)}..."`);
         
         // Determine activity type
         let activityType = 'unknown';
-        if (rowText.includes('dividend payment')) {
+        if (/\bdividends?\b/.test(rowText)) {
           activityType = 'dividend';
         } else if (rowText.includes('trading activity')) {
           activityType = 'trading';
@@ -688,7 +689,8 @@ function addDownloadLink() {
         document.body.removeChild(downloadLink);
         URL.revokeObjectURL(downloadUrl);
 
-        tradingLink.textContent = ' [Download Listed Transactions to CSV]';
+        const dividendCount = allTransactions.filter(transaction => transaction.description === 'Dividend').length;
+        tradingLink.textContent = ` [Download Listed Transactions to CSV] (${dividendCount} dividend transactions exported)`;
         tradingLink.style.color = 'blue';
       } catch (error) {
         console.error('[Betterment Exporter] Activity export failed:', error);
