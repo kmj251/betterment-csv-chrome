@@ -285,9 +285,80 @@ async function loadAllActivities() {
   debugLog('✅ All activities loaded');
 }
 
+function isElementVisible(element) {
+  if (!element.isConnected) return false;
+  for (let parent = element; parent; parent = parent.parentElement) {
+    if (parent.hidden || parent.getAttribute('aria-hidden') === 'true') return false;
+    const style = window.getComputedStyle(parent);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getTradingBlocks() {
+  const blockSelector = 'div.bmt-d_flex.bmt-flex-d_column.bmt-gap_space\\.100';
+  const blocks = [];
+  for (const block of document.querySelectorAll(blockSelector)) {
+    const tickerSpan = block.querySelector('span.bmt-textStyle_text100.bmt-c_text\\.weak');
+    const tickerMatch = tickerSpan?.textContent?.trim().match(/^([A-Z]{2,5})\s*•/);
+    if (!tickerMatch || tickerSpan.closest(blockSelector) !== block) continue;
+    if (isElementVisible(block)) blocks.push({ block, ticker: tickerMatch[1] });
+  }
+  return blocks;
+}
+
+function readTradingTransactions(date, account) {
+  const transactions = [];
+  for (const { block, ticker } of getTradingBlocks()) {
+    let sectionType = 'Trade';
+    for (let parent = block.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+      const heading = parent.querySelector('.bmt-grid-area_leading-content span.bmt-textStyle_text100');
+      if (!heading) continue;
+      const text = heading.textContent?.trim().toLowerCase() || '';
+      if (text.includes('sales') || text.includes('sell')) {
+        sectionType = 'Sell';
+      } else if (text.includes('purchases') || text.includes('buy')) {
+        sectionType = 'Buy';
+      } else if (text.includes('reinvest')) {
+        sectionType = 'Reinvest';
+      } else if (text.includes('rebalance')) {
+        sectionType = 'Rebalance';
+      }
+      break;
+    }
+
+    const values = {};
+    for (const row of block.querySelectorAll('div.bmt-d_flex.bmt-jc_space-between')) {
+      const spans = row.querySelectorAll('span');
+      if (spans.length < 2) continue;
+      const label = spans[0].textContent?.trim().toLowerCase();
+      values[label] = parseFloat(spans[1].textContent.replace(/[$,]/g, ''));
+    }
+
+    // A ticker may render before its numeric fields; do not export a partial flyout.
+    if (![values.amount, values.shares, values['share price']].every(Number.isFinite)) {
+      return [];
+    }
+
+    transactions.push({
+      account,
+      date,
+      description: sectionType,
+      ticker,
+      price: values['share price'],
+      quantity: values.shares,
+      amount: values.amount
+    });
+  }
+
+  return transactions;
+}
+
 // Unified activity parsing - processes all activity rows sequentially
-function parseAllBettermentActivities() {
-  return new Promise((resolve) => {
+function parseAllBettermentActivities(onProgress = () => {}) {
+  return new Promise((resolve, reject) => {
     debugLog('🎯 Starting unified activity parsing...');
     loadAllActivities().then(() => {
       const allTransactions = [];
@@ -297,6 +368,15 @@ function parseAllBettermentActivities() {
       debugLog(`🎯 Found ${activityRows.length} total activity rows to process`);
       
       let currentRowIndex = 0;
+      let waitStartedAt = 0;
+
+      function waitForDetails(callback, phase) {
+        if (Date.now() - waitStartedAt >= 15000) {
+          reject(new Error(`Timed out ${phase} activity ${currentRowIndex + 1}/${activityRows.length}. No CSV was downloaded. Please close the flyout and try again.`));
+          return;
+        }
+        setTimeout(callback, 100);
+      }
       
       function processNextRow() {
         if (currentRowIndex >= activityRows.length) {
@@ -361,6 +441,8 @@ function parseAllBettermentActivities() {
         
         // Expand the row
         debugLog(`🎯 Expanding row ${currentRowIndex + 1}...`);
+        onProgress(`Reading ${activityType} ${currentRowIndex + 1}/${activityRows.length} - ${allTransactions.length} transactions read`);
+        waitStartedAt = Date.now();
         const clickEvent = new MouseEvent('click', {
           view: window,
           bubbles: true,
@@ -379,152 +461,78 @@ function parseAllBettermentActivities() {
       }
     
     function waitForDividendExpansion(date, account) {
-      const detailDivs = document.querySelectorAll('div[data-samba-component="true"].bmt-d_flex.bmt-flex-d_row.bmt-jc_space-between');
-      
-      if (detailDivs.length > 1) {
-        debugLog(`💰 Dividend expansion complete! Found ${detailDivs.length} detail divs`);
-        
-        detailDivs.forEach((div) => {
-          const spans = div.querySelectorAll('span');
-          if (spans.length >= 2) {
-            const tickerText = spans[0].textContent?.trim() || '';
-            const amountText = spans[1].textContent?.trim() || '';
-            
-            // Extract just the ticker symbol (e.g., "VTI" from "VTI • Vanguard Total Stock Market ETF")
-            const tickerMatch = tickerText.match(/^([A-Z]{2,5})\s*•/);
-            if (!tickerMatch) return;
-            
-            const ticker = tickerMatch[1];
-            const amount = parseFloat(amountText.replace(/[$,]/g, ''));
-            
-            if (ticker && !isNaN(amount)) {
-              const existingTransaction = allTransactions.find(t =>
-                t.ticker === ticker &&
-                t.amount === amount &&
-                t.date.toDateString() === date.toDateString()
-              );
-              
-              if (!existingTransaction) {
-                allTransactions.push({
-                  account: account,
-                  date: date,
-                  description: 'Dividend',
-                  ticker: ticker,
-                  price: 0,
-                  quantity: 0,
-                  amount: amount
-                });
-                debugLog(`💰 Added dividend: ${ticker} = $${amount}`);
-              }
-            }
-          }
+      const detailDivs = Array.from(document.querySelectorAll('div[data-samba-component="true"].bmt-d_flex.bmt-flex-d_row.bmt-jc_space-between'))
+        .filter(isElementVisible);
+      const dividends = [];
+      for (const element of detailDivs) {
+        const spans = element.querySelectorAll('span');
+        const tickerMatch = spans[0]?.textContent?.trim().match(/^([A-Z]{2,5})\s*•/);
+        if (!tickerMatch) continue;
+        const amountText = spans[1]?.textContent?.trim() || '';
+        dividends.push({
+          element,
+          ticker: tickerMatch[1],
+          amount: parseFloat(amountText.replace(/[$,]/g, ''))
         });
-        
-        closeAndMoveToNext();
-      } else {
-        debugLog(`⏳ Waiting for dividend expansion...`);
-        setTimeout(() => waitForDividendExpansion(date, account), 100);
       }
-    }
-    
-    function waitForTradingExpansion(date, account) {
-      const expandedSections = document.querySelectorAll('div.bmt-py_space\\.200.bmt-d_flex.bmt-flex-d_column.bmt-gap_space\\.300');
-      
-      let foundDetails = false;
-      let processedSections = 0;
-      
-      for (const section of expandedSections) {
-        const detailContainer = section.querySelector('div.bmt-bg-c_background\\.overlay\\.weak');
-        if (!detailContainer) continue;
-        
-        foundDetails = true;
-        processedSections++;
-        
-        // Determine transaction type from section header
-        let sectionType = 'Trade';
-        const leadingContent = section.querySelector('.bmt-grid-area_leading-content span.bmt-textStyle_text100');
-        if (leadingContent) {
-          const typeText = leadingContent.textContent?.trim().toLowerCase() || '';
-          
-          if (typeText.includes('sales') || typeText.includes('sell')) {
-            sectionType = 'Sell';
-          } else if (typeText.includes('purchases') || typeText.includes('buy')) {
-            sectionType = 'Buy';
-          } else if (typeText.includes('reinvest')) {
-            sectionType = 'Reinvest';
-          } else if (typeText.includes('rebalance')) {
-            sectionType = 'Rebalance';
-          }
-        }
-        
-        // Get all stock blocks
-        const stockBlocks = detailContainer.querySelectorAll('div.bmt-d_flex.bmt-flex-d_column.bmt-gap_space\\.100');
-        
-        stockBlocks.forEach((block) => {
-          const tickerSpan = block.querySelector('span.bmt-textStyle_text100.bmt-c_text\\.weak');
-          if (!tickerSpan) return;
-          
-          const tickerText = tickerSpan.textContent?.trim() || '';
-          const tickerMatch = tickerText.match(/^([A-Z]{2,5})\s*•/);
-          if (!tickerMatch) return;
-          
-          const ticker = tickerMatch[1];
-          let amount = 0;
-          let quantity = 0;
-          let price = 0;
-          
-          const detailRows = block.querySelectorAll('div.bmt-d_flex.bmt-jc_space-between');
-          detailRows.forEach(row => {
-            const spans = row.querySelectorAll('span');
-            if (spans.length >= 2) {
-              const label = spans[0].textContent?.trim().toLowerCase() || '';
-              const value = spans[1].textContent?.trim() || '';
-              
-              if (label === 'amount') {
-                amount = parseFloat(value.replace(/[$,]/g, ''));
-              } else if (label === 'shares') {
-                quantity = parseFloat(value.replace(/[$,]/g, ''));
-              } else if (label === 'share price') {
-                price = parseFloat(value.replace(/[$,]/g, ''));
-              }
-            }
-          });
-          
+
+      if (dividends.length > 0 && dividends.every(dividend => Number.isFinite(dividend.amount))) {
+        for (const { ticker, amount } of dividends) {
           const existingTransaction = allTransactions.find(t =>
+            t.account === account &&
+            t.description === 'Dividend' &&
             t.ticker === ticker &&
             t.amount === amount &&
-            t.description === sectionType &&
             t.date.toDateString() === date.toDateString()
           );
-          
           if (!existingTransaction) {
             allTransactions.push({
-              account: account,
-              date: date,
-              description: sectionType,
-              ticker: ticker,
-              price: price,
-              quantity: quantity,
-              amount: amount
+              account,
+              date,
+              description: 'Dividend',
+              ticker,
+              price: 0,
+              quantity: 0,
+              amount
             });
-            debugLog(`📈 Added: ${sectionType} ${ticker} = ${quantity} shares @ $${price}`);
+            debugLog(`💰 Added dividend: ${ticker} = $${amount}`);
           }
-        });
+        }
+        closeAndMoveToNext(dividends[0].element);
+      } else {
+        debugLog(`⏳ Waiting for dividend expansion...`);
+        waitForDetails(() => waitForDividendExpansion(date, account), 'reading dividend details for');
       }
-      
-      if (foundDetails) {
-        debugLog(`📈 Trading expansion complete! Processed ${processedSections} sections`);
-        closeAndMoveToNext();
+    }
+
+    function waitForTradingExpansion(date, account) {
+      const transactions = readTradingTransactions(date, account);
+
+      if (transactions.length > 0) {
+        for (const transaction of transactions) {
+          const existingTransaction = allTransactions.find(t =>
+            t.ticker === transaction.ticker &&
+            t.amount === transaction.amount &&
+            t.description === transaction.description &&
+            t.date.toDateString() === date.toDateString()
+          );
+
+          if (!existingTransaction) {
+            allTransactions.push(transaction);
+          }
+        }
+        debugLog(`📈 Trading expansion complete! Read ${transactions.length} transactions`);
+        closeAndMoveToNext(getTradingBlocks()[0].block);
       } else {
         debugLog(`⏳ Waiting for trading expansion...`);
-        setTimeout(() => waitForTradingExpansion(date, account), 100);
+        waitForDetails(() => waitForTradingExpansion(date, account), 'reading trading details for');
       }
     }
     
     function waitForAdvisoryFeeExpansion(date, account) {
-      const gridDivs = document.querySelectorAll('div.bmt-d_grid');
+      const gridDivs = Array.from(document.querySelectorAll('div.bmt-d_grid')).filter(isElementVisible);
       
-      let feeFound = false;
+      let feeElement = null;
       for (const gridDiv of gridDivs) {
         const leadingContent = gridDiv.querySelector('.bmt-grid-area_leading-content span');
         const trailingContent = gridDiv.querySelector('.bmt-grid-area_trailing-content span');
@@ -556,80 +564,64 @@ function parseAllBettermentActivities() {
             debugLog(`💵 Added advisory fee: $${amount}`);
           }
           
-          feeFound = true;
+          feeElement = gridDiv;
           break;
         }
       }
       
-      if (feeFound) {
-        closeAndMoveToNext();
+      if (feeElement) {
+        closeAndMoveToNext(feeElement);
       } else {
         debugLog(`⏳ Waiting for advisory fee expansion...`);
-        setTimeout(() => waitForAdvisoryFeeExpansion(date, account), 100);
+        waitForDetails(() => waitForAdvisoryFeeExpansion(date, account), 'reading advisory fee details for');
       }
     }
     
-    function closeAndMoveToNext() {
+    function closeAndMoveToNext(detailElement) {
       debugLog(`🔍 Looking for Close button...`);
+      onProgress(`${allTransactions.length} transactions read - closing activity ${currentRowIndex + 1}/${activityRows.length}`);
+      waitStartedAt = Date.now();
       
-      const closeButtons = Array.from(document.querySelectorAll('button[data-samba-component="true"]'));
-      const closeButton = closeButtons.find(btn => btn.textContent?.trim() === 'Close');
-      
-      if (closeButton) {
-        debugLog(`✅ Clicking Close button...`);
-        closeButton.click();
-        
-        // Wait for details to disappear
-        const waitForClose = () => {
-          const expandedSections = document.querySelectorAll('div.bmt-py_space\\.200.bmt-d_flex.bmt-flex-d_column.bmt-gap_space\\.300');
-          const detailDivs = document.querySelectorAll('div[data-samba-component="true"].bmt-d_flex.bmt-flex-d_row.bmt-jc_space-between');
-          const gridDivs = document.querySelectorAll('div.bmt-d_grid');
-          
-          let stillHasDetails = false;
-          
-          // Check for trading details
-          for (const section of expandedSections) {
-            if (section.querySelector('div.bmt-bg-c_background\\.overlay\\.weak')) {
-              stillHasDetails = true;
-              break;
-            }
+      let flyout = null;
+      let lastCloseAttempt = -Infinity;
+
+      const waitForClose = () => {
+        if (flyout && !isElementVisible(flyout)) {
+          debugLog(`✅ Row ${currentRowIndex + 1} closed`);
+          currentRowIndex++;
+          setTimeout(processNextRow, 100);
+          return;
+        }
+
+        let closeButton;
+        for (let parent = flyout || detailElement?.parentElement || document.body; parent; parent = flyout ? null : parent.parentElement) {
+          const buttons = parent.matches('button') ? [parent] : Array.from(parent.querySelectorAll('button'));
+          closeButton = buttons.find(button =>
+            isElementVisible(button) &&
+            (button.textContent?.trim() === 'Close' || button.getAttribute('aria-label') === 'Close')
+          );
+          if (closeButton) {
+            // Prefer the nearest shared container over unrelated page-wide Close buttons.
+            flyout ||= closeButton.closest('[role="dialog"], dialog, [aria-modal="true"]') ||
+              (parent === document.body ? closeButton : parent);
+            break;
           }
-          
-          // Check for dividend details (more than 1 means details are present)
-          if (detailDivs.length > 1) {
-            stillHasDetails = true;
-          }
-          
-          // Check for advisory fee details
-          for (const gridDiv of gridDivs) {
-            const leadingContent = gridDiv.querySelector('.bmt-grid-area_leading-content span');
-            if (leadingContent?.textContent?.trim() === 'Amount') {
-              stillHasDetails = true;
-              break;
-            }
-          }
-          
-          if (!stillHasDetails) {
-            debugLog(`✅ Row ${currentRowIndex + 1} closed`);
-            currentRowIndex++;
-            setTimeout(() => processNextRow(), 100);
-          } else {
-            debugLog(`⏳ Waiting for close...`);
-            setTimeout(waitForClose, 100);
-          }
-        };
-        
-        setTimeout(waitForClose, 100);
-      } else {
-        debugLog(`⚠️ No Close button found, moving to next row`);
-        currentRowIndex++;
-        setTimeout(() => processNextRow(), 100);
-      }
+        }
+
+        if (closeButton && !closeButton.disabled && Date.now() - lastCloseAttempt >= 500) {
+          lastCloseAttempt = Date.now();
+          closeButton.click();
+        }
+        waitForDetails(waitForClose, flyout ? 'closing' : 'finding the Close button for');
+      };
+
+      // Let the flyout finish mounting before attempting dismissal.
+      setTimeout(waitForClose, 100);
     }
     
       // Start processing
       processNextRow();
-    });
+    }).catch(reject);
   });
 }
 
@@ -670,38 +662,41 @@ function addDownloadLink() {
     
     tradingLink.onclick = async function(e) {
       e.preventDefault();
-      tradingLink.textContent = ' [Processing...]';
+      if (tradingLink.getAttribute('aria-disabled') === 'true') return;
+      tradingLink.setAttribute('aria-disabled', 'true');
+      tradingLink.textContent = ' [Loading activities...]';
       tradingLink.style.color = 'orange';
-      
-      // Use the unified activity parser
-      debugLog('📊 Starting unified activity parsing...');
-      const allTransactions = await parseAllBettermentActivities();
-      debugLog(`📊 Parsing complete. Total transactions: ${allTransactions.length}`);
-      
-      // Sort by date (oldest first)
-      allTransactions.sort((a, b) => a.date - b.date);
-      
-      debugLog('📊 Transactions breakdown:');
-      allTransactions.forEach((t, i) => {
-        debugLog(`  ${i + 1}. ${t.description} ${t.ticker || 'N/A'} - $${t.amount} on ${t.date.toLocaleDateString()}`);
-      });
-      
-      const csvContent = transactionsToCsv(allTransactions);
-      
-      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-      const downloadUrl = URL.createObjectURL(blob);
-      
-      const downloadLink = document.createElement('a');
-      downloadLink.href = downloadUrl;
-      const dateStr = new Date().toISOString().split('T')[0];
-      downloadLink.download = `betterment_transactions_${dateStr}.csv`;
-      
-      document.body.appendChild(downloadLink);
-      downloadLink.click();
-      document.body.removeChild(downloadLink);
-      
-      tradingLink.textContent = ' [Download Listed Transactions to CSV]';
-      tradingLink.style.color = 'blue';
+
+      try {
+        const allTransactions = await parseAllBettermentActivities(message => {
+          tradingLink.textContent = ` [${message}]`;
+        });
+        debugLog(`📊 Parsing complete. Total transactions: ${allTransactions.length}`);
+
+        allTransactions.sort((a, b) => a.date - b.date);
+        const csvContent = transactionsToCsv(allTransactions);
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const downloadUrl = URL.createObjectURL(blob);
+
+        const downloadLink = document.createElement('a');
+        downloadLink.href = downloadUrl;
+        const dateStr = new Date().toISOString().split('T')[0];
+        downloadLink.download = `betterment_transactions_${dateStr}.csv`;
+
+        document.body.appendChild(downloadLink);
+        downloadLink.click();
+        document.body.removeChild(downloadLink);
+        URL.revokeObjectURL(downloadUrl);
+
+        tradingLink.textContent = ' [Download Listed Transactions to CSV]';
+        tradingLink.style.color = 'blue';
+      } catch (error) {
+        console.error('[Betterment Exporter] Activity export failed:', error);
+        tradingLink.textContent = ` [Export failed: ${error.message}]`;
+        tradingLink.style.color = 'red';
+      } finally {
+        tradingLink.removeAttribute('aria-disabled');
+      }
     };
     
     try {

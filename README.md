@@ -54,10 +54,15 @@ Coming soon!
 1. Navigate to the Betterment Activity page
 2. Use the filter to show the transactions you want to export
 3. Click the **[Download Listed Transactions to CSV]** button that appears at the top
-4. Wait for processing to complete
+4. Wait for processing to complete; the button shows the current activity and number of transactions read
 5. CSV file will automatically download
 
 The CSV includes: Account, Date, Transaction Type, Ticker, Price, Shares, and Value.
+
+If reading or closing an activity takes more than 15 seconds, the button shows an
+error instead of waiting indefinitely. No partial CSV is downloaded. Close the
+flyout before retrying. If the error persists, inspect the browser console for
+`[Betterment Exporter] Activity export failed`.
 
 ### Exporting from PDFs
 
@@ -139,10 +144,13 @@ The extension detects when you're on the Betterment Activity page and:
 2. Loads all activities by clicking "Load more" until all are visible
 3. Sequentially expands each activity row
 4. Extracts transaction details based on activity type:
-   - **Dividends**: Ticker and amount
+   - **Dividends**: Ticker and amount, including single-payment flyouts; waits for
+     payment amounts to load before closing
    - **Trading Activity**: Buys, sells, and reinvestments with ticker, price, shares
    - **Advisory Fees**: Fee amount
-5. Closes each row before processing the next
+5. Closes each flyout using its visible Close button, retries if dismissal is
+   initially ignored, and waits until the flyout is hidden or removed before
+   processing the next row
 6. Exports all data to CSV
 
 ### PDF Parsing

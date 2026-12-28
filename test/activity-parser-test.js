@@ -1,4 +1,398 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+
+const contentScript = readFileSync('app/content-script.js', 'utf8');
+const { document } = globalThis;
+
+function tradeBlock(ticker = 'VTI', amount = '$123.45') {
+  return `
+    <div data-samba-component="true" class="bmt-d_flex bmt-flex-d_column bmt-gap_space.100">
+      <div class="bmt-d_flex bmt-flex-d_column">
+        <span class="bmt-textStyle_text100 bmt-c_text.weak">${ticker} • Example ETF</span>
+      </div>
+      <div class="bmt-d_flex bmt-flex-d_column bmt-gap_space.100">
+        <div class="bmt-d_flex bmt-jc_space-between"><span>Amount</span><span>${amount}</span></div>
+        <div class="bmt-d_flex bmt-jc_space-between"><span>Shares</span><span>1.234567</span></div>
+        <div class="bmt-d_flex bmt-jc_space-between"><span>Share price</span><span>$100.00</span></div>
+      </div>
+    </div>`;
+}
+
+function dividendDetails(ticker = 'VO', amount = '$4.56') {
+  return `
+    <div data-samba-component="true" class="bmt-d_flex bmt-flex-d_column bmt-gap_space.150 bmt-py_space.200">
+      <span class="bmt-textStyle_text100">Dividends from</span>
+      <div class="bmt-d_flex bmt-flex-d_column bmt-gap_space.400 bmt-bg-c_background.overlay.weak">
+        <div data-samba-component="true" class="bmt-d_flex bmt-flex-d_row bmt-jc_space-between bmt-gap_space.300">
+          <span class="bmt-textStyle_text100 bmt-c_text.weak">${ticker} • Example ETF</span>
+          <span class="bmt-textStyle_text100 bmt-c_text.weak">${amount}</span>
+        </div>
+      </div>
+    </div>`;
+}
+
+describe('Activity flyouts', () => {
+  let parser;
+  let browser;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '';
+    browser = {
+      document,
+      window: document.defaultView,
+      chrome: globalThis.chrome,
+      location: { href: 'https://example.test/' },
+      MouseEvent: document.defaultView.MouseEvent,
+      Date,
+      Blob: document.defaultView.Blob,
+      URL: { createObjectURL: vi.fn(), revokeObjectURL: vi.fn() },
+      console: { log: vi.fn(), error: vi.fn() },
+      setTimeout: globalThis.setTimeout,
+      setInterval: globalThis.setInterval
+    };
+    parser = runInNewContext(`${contentScript}
+      ;({ readTradingTransactions, parseAllBettermentActivities, addDownloadLink });`, browser);
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  function addActivity(openFlyout, activityType = 'Trading activity') {
+    document.body.innerHTML = `
+      <h1>Activity</h1>
+      <div data-testid="activity-row">
+        <span class="bmt-textStyle_text100">Jan 2, 2025</span>
+        ${activityType}
+        <div class="bmt-grid-area_goal"><span class="bmt-textStyle_text100">Example account</span></div>
+      </div>`;
+    document.querySelector('[data-testid="activity-row"]').addEventListener('click', openFlyout);
+  }
+
+  it('reads the supplied block structure without legacy outer wrappers and closes the flyout', async () => {
+    addActivity(() => {
+      const flyout = document.createElement('div');
+      flyout.innerHTML = `${tradeBlock()}<button data-samba-component="true">Close</button>`;
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    });
+    const progress = vi.fn();
+    const result = parser.parseAllBettermentActivities(progress);
+
+    await vi.advanceTimersByTimeAsync(800);
+
+    expect(await result).toEqual([{
+      account: 'Example account',
+      date: new Date(2025, 0, 2),
+      description: 'Trade',
+      ticker: 'VTI',
+      price: 100,
+      quantity: 1.234567,
+      amount: 123.45
+    }]);
+    expect(progress).toHaveBeenCalledWith('1 transactions read - closing activity 1/1');
+    expect(document.querySelector('button')).toBeNull();
+  });
+
+  it('preserves section types and reads each ticker once with the legacy wrappers', () => {
+    document.body.innerHTML = `
+      <div class="bmt-d_flex bmt-flex-d_column bmt-gap_space.100">
+        <div class="bmt-py_space.200 bmt-d_flex bmt-flex-d_column bmt-gap_space.300">
+          <div class="bmt-grid-area_leading-content"><span class="bmt-textStyle_text100">Purchases</span></div>
+          <div class="bmt-bg-c_background.overlay.weak">${tradeBlock('VTI', '$1,234.56')}</div>
+        </div>
+        <div class="bmt-py_space.200 bmt-d_flex bmt-flex-d_column bmt-gap_space.300">
+          <div class="bmt-grid-area_leading-content"><span class="bmt-textStyle_text100">Sales</span></div>
+          <div class="bmt-bg-c_background.overlay.weak">${tradeBlock('BND')}</div>
+        </div>
+      </div>`;
+
+    const result = parser.readTradingTransactions(new Date(2025, 0, 2), 'Example account');
+
+    expect(result).toHaveLength(2);
+    expect(result[0]).toMatchObject({ ticker: 'VTI', description: 'Buy', amount: 1234.56 });
+    expect(result[1]).toMatchObject({ ticker: 'BND', description: 'Sell' });
+  });
+
+  it('waits for complete numeric details instead of closing on an empty container or exporting zeros', async () => {
+    let flyout;
+    addActivity(() => {
+      flyout = document.createElement('div');
+      flyout.innerHTML = `
+        <div class="bmt-py_space.200 bmt-d_flex bmt-flex-d_column bmt-gap_space.300">
+          <div class="bmt-bg-c_background.overlay.weak">${tradeBlock('VTI', 'Loading...')}</div>
+        </div>
+        <button data-samba-component="true">Close</button>`;
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    });
+    const result = parser.parseAllBettermentActivities();
+
+    await vi.advanceTimersByTimeAsync(800);
+    expect(flyout.isConnected).toBe(true);
+
+    flyout.querySelector('.bmt-bg-c_background\\.overlay\\.weak').innerHTML = tradeBlock();
+    await vi.advanceTimersByTimeAsync(400);
+
+    expect(await result).toHaveLength(1);
+    expect(flyout.isConnected).toBe(false);
+  });
+
+  it('reports an unreadable flyout in the UI, prevents duplicate runs, and permits retry', async () => {
+    const openFlyout = vi.fn();
+    addActivity(openFlyout);
+    parser.addDownloadLink();
+    const link = document.querySelector('[data-betterment-csv-link]');
+    const event = { preventDefault: vi.fn() };
+    const result = link.onclick(event);
+
+    await link.onclick(event);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(link.textContent).toContain('Reading trading 1/1');
+    expect(openFlyout).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(15100);
+    await result;
+
+    expect(link.textContent).toContain('Export failed: Timed out reading trading details for activity 1/1');
+    expect(link.getAttribute('aria-disabled')).toBeNull();
+    expect(browser.console.error).toHaveBeenCalled();
+    expect(browser.URL.createObjectURL).not.toHaveBeenCalled();
+
+    const retry = link.onclick(event);
+    await vi.advanceTimersByTimeAsync(16000);
+    await retry;
+    expect(openFlyout).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects if the flyout does not close instead of waiting forever', async () => {
+    addActivity(() => {
+      const flyout = document.createElement('div');
+      flyout.innerHTML = `${tradeBlock()}<button data-samba-component="true">Close</button>`;
+      document.body.appendChild(flyout);
+    });
+    const result = expect(parser.parseAllBettermentActivities()).rejects.toThrow('Timed out closing activity 1/1');
+
+    await vi.advanceTimersByTimeAsync(16000);
+
+    await result;
+  });
+
+  it.each(['hidden', 'display', 'aria-hidden'])('recognizes a flyout closed with %s despite unrelated page layout elements', async (hideMethod) => {
+    let flyout;
+    addActivity(() => {
+      flyout = document.createElement('div');
+      flyout.setAttribute('role', 'dialog');
+      flyout.innerHTML = `${tradeBlock()}<button data-samba-component="true">Close</button>`;
+      flyout.querySelector('button').onclick = () => {
+        if (hideMethod === 'hidden') flyout.hidden = true;
+        if (hideMethod === 'display') flyout.style.display = 'none';
+        if (hideMethod === 'aria-hidden') flyout.setAttribute('aria-hidden', 'true');
+      };
+      document.body.appendChild(flyout);
+    });
+    const background = document.createElement('div');
+    background.innerHTML = `
+      <div class="bmt-d_grid">
+        <div class="bmt-grid-area_leading-content"><span>Amount</span></div>
+      </div>`;
+    document.body.appendChild(background);
+    const completed = vi.fn();
+    const result = parser.parseAllBettermentActivities().then(completed);
+
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(completed).toHaveBeenCalledOnce();
+    expect(flyout.isConnected).toBe(true);
+    expect(parser.readTradingTransactions(new Date(), 'Example account')).toEqual([]);
+    await result;
+  });
+
+  it('ignores a hidden Close button and retries when the flyout initially ignores dismissal', async () => {
+    const hiddenClose = document.createElement('button');
+    hiddenClose.textContent = 'Close';
+    hiddenClose.setAttribute('data-samba-component', 'true');
+    hiddenClose.hidden = true;
+    hiddenClose.onclick = vi.fn();
+    const unrelatedClose = hiddenClose.cloneNode(true);
+    unrelatedClose.hidden = false;
+    unrelatedClose.onclick = vi.fn();
+    let closeAttempts = 0;
+    let flyout;
+    addActivity(() => {
+      let ready = false;
+      globalThis.setTimeout(() => { ready = true; }, 350);
+      flyout = document.createElement('div');
+      flyout.innerHTML = `${tradeBlock()}<button data-samba-component="true">Close</button>`;
+      flyout.querySelector('button').onclick = () => {
+        closeAttempts++;
+        if (ready) flyout.remove();
+      };
+      document.body.appendChild(flyout);
+    });
+    document.body.append(hiddenClose, unrelatedClose);
+    const completed = vi.fn();
+    const result = parser.parseAllBettermentActivities().then(completed);
+
+    await vi.advanceTimersByTimeAsync(1500);
+
+    expect(hiddenClose.onclick).not.toHaveBeenCalled();
+    expect(unrelatedClose.onclick).not.toHaveBeenCalled();
+    expect(closeAttempts).toBeGreaterThan(1);
+    expect(flyout.isConnected).toBe(false);
+    expect(completed).toHaveBeenCalledOnce();
+    await result;
+  });
+
+  it('only opens the next activity after the current flyout is hidden', async () => {
+    const openings = [];
+    let flyout;
+    const openFlyout = () => {
+      openings.push(!flyout || flyout.hidden);
+      flyout = document.createElement('div');
+      flyout.setAttribute('role', 'dialog');
+      flyout.innerHTML = `${tradeBlock(openings.length === 1 ? 'VTI' : 'BND')}
+        <button data-samba-component="true">Close</button>`;
+      flyout.querySelector('button').onclick = () => { flyout.hidden = true; };
+      document.body.appendChild(flyout);
+    };
+    addActivity(openFlyout);
+    const secondRow = document.querySelector('[data-testid="activity-row"]').cloneNode(true);
+    secondRow.addEventListener('click', openFlyout);
+    document.body.appendChild(secondRow);
+    const result = parser.parseAllBettermentActivities();
+
+    await vi.advanceTimersByTimeAsync(1500);
+
+    expect(openings).toEqual([true, true]);
+    expect((await result).map(transaction => transaction.ticker)).toEqual(['VTI', 'BND']);
+  });
+
+  it.each(['Dividend payment', 'Dividends', 'Dividend\u00a0payment', 'Trading activity'])('exports dividend CSV from a %s row with the supplied Dividends flyout title', async activityType => {
+    addActivity(() => {
+      const flyout = document.createElement('div');
+      flyout.innerHTML = `<h1>Dividends</h1>${dividendDetails()}<button>Close</button>`;
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    }, activityType);
+    browser.URL.createObjectURL.mockReturnValue('blob:dividend-test');
+    const download = vi.spyOn(document.defaultView.HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    parser.addDownloadLink();
+    const link = document.querySelector('[data-betterment-csv-link]');
+    const result = link.onclick({ preventDefault: vi.fn() });
+
+    await vi.advanceTimersByTimeAsync(1000);
+
+    await result;
+    expect(browser.URL.createObjectURL).toHaveBeenCalledOnce();
+    const csv = await browser.URL.createObjectURL.mock.calls[0][0].text();
+    expect(csv).toBe(
+      '"Account","Date","Transaction_Type","Ticker","Price","Shares","Value"\n' +
+      '"Example account","1/2/2025","Dividend","VO","0.00","0.000000","4.56"'
+    );
+    expect(download).toHaveBeenCalledOnce();
+    expect(document.querySelector('button')).toBeNull();
+    expect(link.textContent).toContain('Download Listed Transactions to CSV');
+    expect(link.textContent).toContain('1 dividends exported');
+  });
+
+  it('does not close a dividend flyout just because unrelated layout rows have loaded', async () => {
+    let details;
+    const close = vi.fn();
+    addActivity(() => {
+      const flyout = document.createElement('div');
+      flyout.innerHTML = `
+        <div data-samba-component="true" class="bmt-d_flex bmt-flex-d_row bmt-jc_space-between">
+          <span>Account</span><span>Example account</span>
+        </div>
+        <div data-samba-component="true" class="bmt-d_flex bmt-flex-d_row bmt-jc_space-between">
+          <span>Status</span><span>Complete</span>
+        </div>
+        <section></section><button>Close</button>`;
+      details = flyout.querySelector('section');
+      flyout.querySelector('button').onclick = () => { close(); flyout.remove(); };
+      document.body.appendChild(flyout);
+    }, 'Dividend payment');
+    const result = parser.parseAllBettermentActivities();
+
+    await vi.advanceTimersByTimeAsync(800);
+    expect(close).not.toHaveBeenCalled();
+
+    details.innerHTML = dividendDetails();
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(await result).toHaveLength(1);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('waits for all dividend amounts and ignores hidden payments from an earlier flyout', async () => {
+    let details;
+    let flyout;
+    addActivity(() => {
+      flyout = document.createElement('div');
+      flyout.innerHTML = `
+        <section>${dividendDetails('VO')}${dividendDetails('VTI', 'Loading...')}</section>
+        <button>Close</button>`;
+      details = flyout.querySelector('section');
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    }, 'Dividend payment');
+    const hiddenFlyout = document.createElement('div');
+    hiddenFlyout.hidden = true;
+    hiddenFlyout.innerHTML = dividendDetails('BND', '$99.99');
+    document.body.appendChild(hiddenFlyout);
+    const result = parser.parseAllBettermentActivities();
+
+    await vi.advanceTimersByTimeAsync(800);
+    expect(flyout.isConnected).toBe(true);
+
+    details.innerHTML = `${dividendDetails('VO')}${dividendDetails('VTI', '$1,234.56')}`;
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect((await result).map(({ ticker, amount }) => ({ ticker, amount }))).toEqual([
+      { ticker: 'VO', amount: 4.56 },
+      { ticker: 'VTI', amount: 1234.56 }
+    ]);
+  });
+
+  it('preserves dividends matching a trade or a payment in a different account', async () => {
+    addActivity(() => {
+      const flyout = document.createElement('div');
+      flyout.innerHTML = `${tradeBlock()}<button>Close</button>`;
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    });
+    for (const account of ['Example account', 'Second account']) {
+      const row = document.querySelector('[data-testid="activity-row"]').cloneNode(true);
+      row.innerHTML = row.innerHTML.replace('Trading activity', 'Dividend payment');
+      row.querySelector('.bmt-grid-area_goal span').textContent = account;
+      row.addEventListener('click', () => {
+        const flyout = document.createElement('div');
+        flyout.innerHTML = `${dividendDetails('VTI', '$123.45')}${dividendDetails('VO')}
+          <button>Close</button>`;
+        flyout.querySelector('button').onclick = () => flyout.remove();
+        document.body.appendChild(flyout);
+      });
+      document.body.appendChild(row);
+    }
+    const result = parser.parseAllBettermentActivities();
+
+    await vi.advanceTimersByTimeAsync(2000);
+
+    expect((await result).map(({ account, description, ticker }) => ({ account, description, ticker }))).toEqual([
+      { account: 'Example account', description: 'Trade', ticker: 'VTI' },
+      { account: 'Example account', description: 'Dividend', ticker: 'VTI' },
+      { account: 'Example account', description: 'Dividend', ticker: 'VO' },
+      { account: 'Second account', description: 'Dividend', ticker: 'VTI' },
+      { account: 'Second account', description: 'Dividend', ticker: 'VO' }
+    ]);
+  });
+});
 
 describe('Betterment Activity Parser Tests', () => {
   describe('CSV Data Format', () => {
