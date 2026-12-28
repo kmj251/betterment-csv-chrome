@@ -394,10 +394,14 @@ function parseAllBettermentActivities(onProgress = () => {}) {
         
         // Determine activity type
         let activityType = 'unknown';
-        if (/\bdividends?\b/.test(rowText)) {
+        if (/\bdividend reinvestment\b/.test(rowText)) {
+          activityType = 'dividend-reinvestment';
+        } else if (/\bdividends?\b/.test(rowText)) {
           activityType = 'dividend';
         } else if (rowText.includes('trading activity')) {
           activityType = 'trading';
+        } else if (/^(?:[a-z][a-z0-9.-]*\s+)?buy$/.test(rowText)) {
+          activityType = 'buy';
         } else if (rowText.includes('advisory fee')) {
           activityType = 'advisory-fee';
         } else if (rowText.includes('securities lending income')) {
@@ -454,10 +458,14 @@ function parseAllBettermentActivities(onProgress = () => {}) {
         row.dispatchEvent(clickEvent);
         
         // Wait for expansion and parse based on type
-        if (activityType === 'dividend') {
+        if (activityType === 'dividend-reinvestment') {
+          waitForAmountExpansion(activityDate, account, 'Dividend Reinvestment');
+        } else if (activityType === 'dividend') {
           waitForDividendExpansion(activityDate, account);
         } else if (activityType === 'trading') {
           waitForTradingExpansion(activityDate, account);
+        } else if (activityType === 'buy') {
+          waitForAmountExpansion(activityDate, account, 'Buy');
         } else if (activityType === 'advisory-fee') {
           waitForAmountExpansion(activityDate, account, 'Advisory Fee');
         } else if (activityType === 'securities-lending-income') {
@@ -540,12 +548,29 @@ function parseAllBettermentActivities(onProgress = () => {}) {
       let amountElement = null;
       for (const gridDiv of gridDivs) {
         const leadingContent = gridDiv.querySelector('.bmt-grid-area_leading-content span');
-        const trailingContent = gridDiv.querySelector('.bmt-grid-area_trailing-content span');
+        const trailingContent = gridDiv.querySelector('.bmt-grid-area_trailing-content');
         
         if (leadingContent?.textContent?.trim() === 'Amount' && trailingContent) {
-          const amountText = trailingContent.textContent?.trim() || '';
+          const amountText = trailingContent.querySelector('span')?.textContent?.trim() || '';
           let amount = parseFloat(amountText.replace(/[$,]/g, ''));
           if (!Number.isFinite(amount)) continue;
+
+          let ticker = '';
+          let price = 0;
+          let quantity = 0;
+          if (description === 'Dividend Reinvestment' || description === 'Buy') {
+            const title = gridDiv.closest('[role="dialog"]')?.querySelector('h1')?.textContent?.trim() || '';
+            const tickerMatch = title.match(description === 'Buy'
+              ? /^([A-Z][A-Z0-9.-]*)\s+Buy$/i
+              : /^([A-Z][A-Z0-9.-]*)\s+Dividend\s+Reinvestment$/i);
+            const shareText = trailingContent.querySelectorAll('span')[1]?.textContent?.trim() || '';
+            const shareMatch = shareText.match(/^([\d,]+(?:\.\d+)?)\s+shares?\s+at\s+\$([\d,]+(?:\.\d+)?)\s*\/share$/i);
+            if (!tickerMatch || !shareMatch) continue;
+            ticker = tickerMatch[1].toUpperCase();
+            quantity = parseFloat(shareMatch[1].replace(/,/g, ''));
+            price = parseFloat(shareMatch[2].replace(/,/g, ''));
+            if (![quantity, price].every(Number.isFinite)) continue;
+          }
           
           if (description === 'Advisory Fee' && amount > 0) {
             amount = -amount;
@@ -554,6 +579,7 @@ function parseAllBettermentActivities(onProgress = () => {}) {
           const existingTransaction = allTransactions.find(t =>
             t.account === account &&
             t.description === description &&
+            t.ticker === ticker &&
             t.amount === amount &&
             t.date.toDateString() === date.toDateString()
           );
@@ -563,9 +589,9 @@ function parseAllBettermentActivities(onProgress = () => {}) {
               account: account,
               date: date,
               description,
-              ticker: '',
-              price: 0,
-              quantity: 0,
+              ticker,
+              price,
+              quantity,
               amount: amount
             });
             debugLog(`Added ${description}: $${amount}`);

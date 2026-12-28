@@ -150,7 +150,14 @@ The extension detects when you're on the Betterment Activity page and:
 4. Extracts transaction details based on activity type:
    - **Dividends**: Ticker and amount, including single-payment flyouts; waits for
      payment amounts to load before closing
+   - **Dividend Reinvestment**: Recognizes descriptions such as
+     `MSFT Dividend Reinvestment`; exports the ticker from the flyout title and
+     amount, shares, and share price as a separate `Dividend Reinvestment`
+     transaction, not a cash dividend
    - **Trading Activity**: Buys, sells, and reinvestments with ticker, price, shares
+   - **Single-security Buys**: Recognizes `Buy` and ticker-prefixed descriptions
+     such as `MSFT Buy`; exports the ticker, amount, shares, and share price as
+     a `Buy` transaction
    - **Advisory Fees**: Fee amount
    - **Securities Lending Income**: Income amount, exported as
      `Securities Lending Income` with no ticker and zero price/shares

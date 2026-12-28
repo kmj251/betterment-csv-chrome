@@ -32,7 +32,7 @@ function dividendDetails(ticker = 'VO', amount = '$4.56') {
     </div>`;
 }
 
-function amountDetails(amount = '$0.02') {
+function amountDetails(amount = '$0.02', shareDetails = '') {
   return `
     <div data-samba-component="true" class="bmt-d_grid bmt-ai_center bmt-bg_background.surface bmt-py_space.200 bmt-px_space.0">
       <div data-samba-component="true" class="bmt-grid-area_leading-content bmt-d_flex bmt-flex-d_column">
@@ -40,6 +40,23 @@ function amountDetails(amount = '$0.02') {
       </div>
       <div data-samba-component="true" class="bmt-grid-area_trailing-content bmt-d_flex bmt-flex-d_column">
         <span class="bmt-textStyle_text100">${amount}</span>
+        ${shareDetails ? `<span class="bmt-textStyle_text50 bmt-c_text.weak">${shareDetails}</span>` : ''}
+      </div>
+    </div>`;
+}
+
+function singleSecurityDetails(ticker = 'MSFT', shareDetails = '0.007000 shares at $440.00/share', activityType = 'Dividend Reinvestment', amount = '$3.08') {
+  return `
+    <div data-drawer-content="">
+      <p class="bmt-sr_true">${ticker} ${activityType}</p>
+      <div class="bmt-d_grid">
+        <h1>${ticker} ${activityType}</h1>
+        <div class="bmt-pt_space.200 bmt-pb_space.800">
+          ${amountDetails('Example account').replace('>Amount<', '>Account<')}
+          <div role="separator"></div>
+          ${amountDetails(amount, shareDetails)}
+        </div>
+        <button>Close</button>
       </div>
     </div>`;
 }
@@ -506,6 +523,135 @@ describe('Activity flyouts', () => {
       { account: 'Second account', description: 'Securities Lending Income', amount: 0.02 },
       { account: 'Example account', description: 'Advisory Fee', amount: -0.02 }
     ]);
+  });
+
+  it.each(['Dividend Reinvestment', 'MSFT Dividend Reinvestment'])('exports %s with the ticker and share details from the supplied dialog structure', async activityType => {
+    addActivity(() => {
+      const flyout = document.createElement('div');
+      flyout.setAttribute('role', 'dialog');
+      flyout.innerHTML = singleSecurityDetails();
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    }, activityType);
+    browser.URL.createObjectURL.mockReturnValue('blob:reinvestment-test');
+    const download = vi.spyOn(document.defaultView.HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    parser.addDownloadLink();
+    const completed = vi.fn();
+    const result = document.querySelector('[data-betterment-csv-link]').onclick({ preventDefault: vi.fn() }).then(completed);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(completed).toHaveBeenCalledOnce();
+    await result;
+
+    expect(browser.URL.createObjectURL).toHaveBeenCalledOnce();
+    const csv = await browser.URL.createObjectURL.mock.calls[0][0].text();
+    expect(csv).toBe(
+      '"Account","Date","Transaction_Type","Ticker","Price","Shares","Value"\n' +
+      '"Example account","1/2/2025","Dividend Reinvestment","MSFT","440.00","0.007000","3.08"'
+    );
+    expect(download).toHaveBeenCalledOnce();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it.each(['Dividend Reinvestment', 'Buy'])('waits for the %s ticker and complete share details instead of exporting partial data', async activityType => {
+    let flyout;
+    addActivity(() => {
+      flyout = document.createElement('div');
+      flyout.setAttribute('role', 'dialog');
+      flyout.innerHTML = singleSecurityDetails('MSFT', 'Loading...', activityType);
+      flyout.querySelector('h1').textContent = 'Loading...';
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    }, `MSFT ${activityType}`);
+    const result = parser.parseAllBettermentActivities();
+
+    await vi.advanceTimersByTimeAsync(800);
+    expect(flyout.isConnected).toBe(true);
+
+    flyout.querySelector('h1').textContent = `MSFT ${activityType}`;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(flyout.isConnected).toBe(true);
+
+    flyout.querySelector('.bmt-textStyle_text50').textContent = '0.007000 shares at $440.00/share';
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(await result).toMatchObject([{
+      description: activityType,
+      ticker: 'MSFT',
+      amount: 3.08,
+      price: 440,
+      quantity: 0.007
+    }]);
+  });
+
+  it('keeps reinvestments in different securities, a buy, and an ordinary dividend with the same amount', async () => {
+    const openReinvestment = ticker => {
+      const flyout = document.createElement('div');
+      flyout.setAttribute('role', 'dialog');
+      flyout.innerHTML = singleSecurityDetails(ticker);
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    };
+    addActivity(() => openReinvestment('MSFT'), 'MSFT Dividend Reinvestment');
+    const secondRow = document.querySelector('[data-testid="activity-row"]').cloneNode(true);
+    secondRow.querySelector('.bmt-grid-area_description span').textContent = 'VTI Dividend Reinvestment';
+    secondRow.addEventListener('click', () => openReinvestment('VTI'));
+    document.body.appendChild(secondRow);
+    const buyRow = secondRow.cloneNode(true);
+    buyRow.querySelector('.bmt-grid-area_description span').textContent = 'MSFT Buy';
+    buyRow.addEventListener('click', () => {
+      const flyout = document.createElement('div');
+      flyout.setAttribute('role', 'dialog');
+      flyout.innerHTML = singleSecurityDetails('MSFT', '0.007000 shares at $440.00/share', 'Buy');
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    });
+    document.body.appendChild(buyRow);
+    const dividendRow = secondRow.cloneNode(true);
+    dividendRow.querySelector('.bmt-grid-area_description span').textContent = 'MSFT Dividend';
+    dividendRow.addEventListener('click', () => {
+      const flyout = document.createElement('div');
+      flyout.innerHTML = `${dividendDetails('MSFT', '$3.08')}<button>Close</button>`;
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    });
+    document.body.appendChild(dividendRow);
+    const result = parser.parseAllBettermentActivities();
+
+    await vi.advanceTimersByTimeAsync(2000);
+
+    expect((await result).map(({ description, ticker, amount }) => ({ description, ticker, amount }))).toEqual([
+      { description: 'Dividend Reinvestment', ticker: 'MSFT', amount: 3.08 },
+      { description: 'Dividend Reinvestment', ticker: 'VTI', amount: 3.08 },
+      { description: 'Buy', ticker: 'MSFT', amount: 3.08 },
+      { description: 'Dividend', ticker: 'MSFT', amount: 3.08 }
+    ]);
+  });
+
+  it.each(['Buy', 'MSFT Buy', 'VTI Buy'])('exports %s with the ticker, amount, shares, and price from the supplied single-security dialog', async activityType => {
+    const ticker = activityType === 'VTI Buy' ? 'VTI' : 'MSFT';
+    addActivity(() => {
+      const flyout = document.createElement('div');
+      flyout.setAttribute('role', 'dialog');
+      flyout.innerHTML = singleSecurityDetails(ticker, '1.234560 shares at $1,000.00/share', 'Buy', '$1,234.56');
+      flyout.querySelector('button').onclick = () => flyout.remove();
+      document.body.appendChild(flyout);
+    }, activityType);
+    browser.URL.createObjectURL.mockReturnValue('blob:buy-test');
+    const download = vi.spyOn(document.defaultView.HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    parser.addDownloadLink();
+    const result = document.querySelector('[data-betterment-csv-link]').onclick({ preventDefault: vi.fn() });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await result;
+
+    expect(browser.URL.createObjectURL).toHaveBeenCalledOnce();
+    const csv = await browser.URL.createObjectURL.mock.calls[0][0].text();
+    expect(csv).toBe(
+      '"Account","Date","Transaction_Type","Ticker","Price","Shares","Value"\n' +
+      `"Example account","1/2/2025","Buy","${ticker}","1000.00","1.234560","1234.56"`
+    );
+    expect(download).toHaveBeenCalledOnce();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 });
 
